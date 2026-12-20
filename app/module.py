@@ -213,7 +213,15 @@ def _after_cutoff(facts):
 
 def _shifted_week(facts, week):
     if not week:
-        return _shifted_week(facts, week_of(moment((facts.get("ticket") or {}).get("created_at") or "2026-01-01T00:00:00", _tz(facts))))
+        return _shifted_week(
+            facts,
+            week_of(
+                moment(
+                    (facts.get("ticket") or {}).get("created_at") or "2026-01-01T00:00:00",
+                    _tz(facts),
+                )
+            ),
+        )
     if not _after_cutoff(facts):
         return week
     m = re.fullmatch(r"\s*(\d{4})-W(\d{1,2})\s*", str(week))
@@ -506,7 +514,9 @@ def decide(event, facts, reading):
                 )
             elif intent == "cancel":
                 change = Action(
-                    tool="subscription_cancel", args={"subscription_id": facts.get("subscription_id")}, key=["cancel", facts.get("subscription_id")]
+                    tool="subscription_cancel",
+                    args={"subscription_id": facts.get("subscription_id")},
+                    key=["cancel", facts.get("subscription_id")],
                 )
             elif intent == "swap_meal":
                 change = _swap_action(facts, details.get("meal"))
