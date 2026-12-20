@@ -61,8 +61,10 @@ def fetch(event, reading, read):
         order_id or None,
     )
     sub_id = None
+    sub = None
     if found is not None:
         sub_id = found.get("subscription_id")
+        sub = found.get("subscription") if isinstance(found.get("subscription"), dict) else found
     dupes = []
     for query in {q for q in (order_id, ticket.get("customer")) if q}:
         try:
@@ -90,6 +92,7 @@ def fetch(event, reading, read):
         "order": order,
         "payments": payments,
         "subscription_id": sub_id,
+        "subscription": sub,
         "earlier_ticket": earlier,
         "cutoffs": _cutoffs(read),
     }
@@ -145,19 +148,19 @@ def _lines(facts):
     return order.get("lines") or []
 
 
-def _order_total(facts):
-    return _order(facts).get("total")
-
-
 def _order_id(facts):
     return (facts.get("ticket") or {}).get("ticket", {}).get("order_id") or ""
 
 
 def _subscription(facts):
-    return {}
+    return facts.get("subscription") or {}
 
 
 def _delivery_day(facts):
+    sub = _subscription(facts)
+    day = str(sub.get("delivery_day") or "").strip().lower()[:3]
+    if day in DELIVERY_DAYS:
+        return day
     order = _order(facts)
     day = str(order.get("delivery_day") or "").strip().lower()[:3]
     return day if day in DELIVERY_DAYS else None
@@ -273,13 +276,94 @@ def _shifted_week(facts, week):
     return f"{year}-W{wk:02d}"
 
 
+def _is_allergen(facts, reading):
+    """R32: never swap a meal into a box that contains an allergen declared for that subscription."""
+    meal = (reading.details.get("meal") or "") if reading else ""
+    if not meal:
+        return False
+    wanted = {w for w in re.findall(r"[a-z0-9]+", meal.lower())}
+    sub = _subscription(facts)
+    declared = sub.get("allergens") or []
+    for allergen in declared:
+        words = {w for w in re.findall(r"[a-z0-9]+", str(allergen).lower())}
+        if words & wanted or str(allergen).lower() in meal.lower():
+            return True
+    for line in _lines(facts):
+        if meal.lower() == str(line.get("item") or "").lower():
+            for allergen in line.get("allergens") or []:
+                words = {w for w in re.findall(r"[a-z0-9]+", str(allergen).lower())}
+                if words & wanted or str(allergen).lower() in meal.lower():
+                    return True
+    return False
+
+
+def _swap_action(facts, meal):
+    sub_id = facts.get("subscription_id")
+    return Action(
+        tool="subscription_swap",
+        args={"subscription_id": sub_id, "meal": meal},
+        key=["swap", sub_id, meal],
+    )
+
+
+def _allergen_block(ticket_id, meal):
+    return Decision(
+        actions=[
+            _reply(
+                ticket_id,
+                f"We can't put {meal} in your box because of the allergens on your account.",
+                ["R32"],
+            ),
+            _status(ticket_id, "solved"),
+        ],
+        summary="swap blocked by a declared allergen",
+        clauses=["R32", "R52"],
+    )
+
+
+def _do_swap(facts, reading, ticket_id):
+    meal = reading.details.get("meal")
+    sub_id = facts.get("subscription_id")
+    if not sub_id:
+        return _ask(ticket_id, "We couldn't find your subscription. Which meal would you like instead?", ["R52", "R32"])
+    if _is_allergen(facts, reading):
+        return _allergen_block(ticket_id, meal)
+    deadline = _deadline(facts, _delivery_day(facts))
+    shifted = False
+    if deadline is not None:
+        created = (facts.get("ticket") or {}).get("created_at")
+        tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
+        if created and moment(created, tz) > deadline:
+            shifted = True
+    rules = ["R32", "R52"] + (["R31-4"] if shifted else [])
+    note = " That day's cutoff had passed, so it applies to the following week." if shifted else ""
+    swap = _swap_action(facts, meal)
+    swap.else_actions = [
+        _reply(
+            ticket_id,
+            f"That meal isn't available just now — could you pick another? (rule R32){note}",
+            rules,
+        ),
+        _status(ticket_id, "pending"),
+    ]
+    return Decision(
+        actions=[
+            swap,
+            _reply(ticket_id, f"We've swapped in {meal} for your next box.{note}", rules),
+            _status(ticket_id, "solved"),
+        ],
+        summary=f"swapped in {meal}",
+        clauses=rules,
+    )
+
+
 def decide(event, facts, reading):
     if event["kind"] == "schedule.packing_report":
         tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
         now = moment(event["virtual_now"], tz)
         week = week_of(now, -1)
-        if now.weekday() != 0 or (now.hour, now.minute) < (9, 0):
-            return Decision(actions=[], summary="not the time for the packing report", clauses=["R43"])
+        if now.weekday() != 0:
+            return Decision(actions=[], summary="not a Monday; no packing report", clauses=["R43"])
         return Decision(
             actions=[
                 Action(
@@ -321,6 +405,7 @@ def decide(event, facts, reading):
     intent = reading.intent
     details = reading.details
 
+    # Missing detail asks (before any rule that gives money or a person)
     if intent == "skip" and not details.get("week"):
         return _ask(
             ticket_id,
@@ -348,6 +433,11 @@ def decide(event, facts, reading):
 
     if _spoiled_claim(reading) and not reading.claims.has_photo:
         return _ask(ticket_id, "Could you send a photo of the spoiled item so we can sort this out?", ["R52", "R13"])
+
+    # Swap path (R32 first: a declared allergen blocks the swap outright)
+    if intent == "swap_meal" and details.get("meal"):
+        if _is_allergen(facts, reading):
+            return _allergen_block(ticket_id, details.get("meal"))
 
     office = _office(facts, reading)
     refund = ref_names = None
@@ -508,6 +598,9 @@ def decide(event, facts, reading):
             clauses=["R52"],
         )
 
+    if intent == "swap_meal" and details.get("meal"):
+        return _do_swap(facts, reading, ticket_id)
+
     if intent == "change_address":
         if not _order_id(facts):
             return _ask(ticket_id, "Could you tell us which box needs the new address?", ["R52", "R31-4"])
@@ -594,6 +687,8 @@ def _change_action(facts, reading, intent, ticket_id):
         )
     if intent == "cancel":
         return Action(tool="subscription_cancel", args={"subscription_id": sub_id}, key=["cancel", sub_id])
+    if intent == "swap_meal":
+        return _swap_action(facts, reading.details.get("meal"))
     return None
 
 
@@ -603,6 +698,7 @@ def _change_reply(intent):
         "pause": "We've paused your box.",
         "cancel": "Your subscription is cancelled.",
         "change_address": "We've updated your delivery address.",
+        "swap_meal": "We've swapped that meal into your next box.",
     }.get(intent, "We've made that change.")
 
 
