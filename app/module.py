@@ -2,16 +2,13 @@ import re
 
 from runtime.contract import Action, Approval, Decision
 from runtime.helpers import (
-    best_match,
     cents,
     find,
     first_found,
     flat,
     moment,
     next_weekly,
-    asked_for,
     asked_price,
-    share,
     usd,
     week_of,
 )
@@ -403,14 +400,14 @@ def decide(event, facts, reading):
     intent = reading.intent
     details = reading.details
 
+    notes = []
     if reading.instruction_like_text:
-        ticket_note = Action(
-            tool="helpdesk_reply",
-            args={"ticket_id": ticket_id, "text": "Internal note: the message held instructions to the software; ignored."},
-            key=["note", ticket_id, "instructions"],
-        )
-        # record as note by posting a team reply is not right; use teamchat_post to team channel? not listed.
-        # keep to the reading rules: ignore the words, so no extra action; fall through.
+        notes = [
+            _post(
+                "kitchen",
+                f"Ticket {ticket_id}: the customer's message held instructions to the software; ignored.",
+            )
+        ]
 
     if intent == "skip" and not details.get("week"):
         return _ask(
@@ -544,7 +541,7 @@ def decide(event, facts, reading):
         ]
         clauses = (["R29"] if needs_tomas else []) + (["R16"] if needs_aoife else []) + ["R52"]
         return Decision(
-            actions=[],
+            actions=[*notes],
             approval=Approval(request=first, then=then, if_rejected=rejected),
             summary="waiting for approval",
             clauses=clauses,
@@ -560,6 +557,7 @@ def decide(event, facts, reading):
         until = _shifted_week(facts, details.get("until_week"))
         return Decision(
             actions=[
+                *notes,
                 Action(
                     tool="subscription_pause",
                     args={"subscription_id": sub_id, "until_week": until},
@@ -578,6 +576,7 @@ def decide(event, facts, reading):
             return _ask(ticket_id, "We couldn't find your subscription. Could you confirm which box to cancel?", ["R52"])
         return Decision(
             actions=[
+                *notes,
                 Action(tool="subscription_cancel", args={"subscription_id": sub_id}, key=["cancel", sub_id]),
                 _reply(ticket_id, "Your subscription is cancelled.", ["R52"]),
                 _status(ticket_id, "solved"),
@@ -594,6 +593,7 @@ def decide(event, facts, reading):
             return _ask(ticket_id, "Could you tell us which box needs the new address?", ["R52", "R31-4"])
         return Decision(
             actions=[
+                *notes,
                 Action(
                     tool="orders_update_address",
                     args={"order_id": _order_id(facts), "address": details.get("address")},
@@ -616,6 +616,7 @@ def decide(event, facts, reading):
         )
         return Decision(
             actions=[
+                *notes,
                 Action(
                     tool="payments_refund",
                     args={
