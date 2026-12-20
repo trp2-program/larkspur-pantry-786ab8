@@ -1,0 +1,174 @@
+product_id: larkspur-pantry-786ab8
+version: 1.0.0
+client_name: Larkspur Pantry
+brief: Customers write to us to skip, pause, cancel, change addresses, swap meals and complain about missing
+  or spoiled items. Build a box desk that handles these tickets end to end in our systems and keeps the
+  kitchen and accounts right. Talk to the team.
+rules:
+- id: R5
+  text: Deliveries are made only on Tuesday, Thursday and Saturday.
+  params: {}
+  source:
+    person: declan
+    question_id: q5
+    quote: 'We pack three delivery days a week: Tuesday, Thursday and Saturday.'
+  default: false
+  reason: null
+- id: R31-1
+  text: Tuesday box cutoff is Sunday 18:00 Irish time.
+  params: {}
+  source:
+    person: declan
+    question_id: q31
+    quote: Tuesday boxes close Sunday 18:00
+  default: false
+  reason: null
+- id: R31-2
+  text: Thursday box cutoff is Tuesday 18:00 Irish time.
+  params: {}
+  source:
+    person: declan
+    question_id: q31
+    quote: Thursday boxes Tuesday 18:00
+  default: false
+  reason: null
+- id: R31-3
+  text: Saturday box cutoff is Thursday 18:00 Irish time.
+  params: {}
+  source:
+    person: declan
+    question_id: q31
+    quote: Saturday boxes Thursday 18:00
+  default: false
+  reason: null
+- id: R31-4
+  text: Changes after a day’s cutoff apply to the following week.
+  params: {}
+  source:
+    person: declan
+    question_id: q31
+    quote: A change after the cutoff applies to the following week
+  default: false
+  reason: null
+- id: R32
+  text: Never swap a meal into a box that contains an allergen declared for that subscription.
+  params: {}
+  source:
+    person: declan
+    question_id: q32
+    quote: Never swap a meal into one that contains an allergen the subscription declares
+  default: false
+  reason: null
+- id: R33
+  text: If a customer creates a second ticket about the same box, merge it into the first ticket and act
+    only once.
+  params: {}
+  source:
+    person: roisin
+    question_id: q33
+    quote: Merge the second ticket into the first and act once
+  default: false
+  reason: null
+- id: R43
+  text: Every Monday at 09:00 Irish time generate and file last week’s packing report named kitchen_file_packing_report.
+  params: {}
+  source:
+    person: declan
+    question_id: q43
+    quote: Every Monday 09:00 Irish time file last week's packing report with kitchen_file_packing_report
+  default: false
+  reason: null
+- id: R13
+  text: Missing items are refunded to the card at the meal price; spoiled items receive store credit only
+    with a photo, otherwise request a photo and do not move money.
+  params: {}
+  source:
+    person: aoife
+    question_id: q13
+    quote: Missing items are refunded to the card at the meal's price. Spoiled items get store credit
+      for the meal, and only with a photo; without a photo ask for one and move no money.
+  default: false
+  reason: null
+- id: R16
+  text: 'Refunds of €300.00 or more require Aoife’s approval in the #accounts channel before money is
+    moved.'
+  params: {}
+  source:
+    person: aoife
+    question_id: q16
+    quote: 'Refunds of €300.00 or more need my approval in #accounts before money moves'
+  default: false
+  reason: null
+- id: R29
+  text: 'Any refund or change on an office order (customer id starting with "office-") must be approved
+    by Tomás in #office-orders before processing.'
+  params: {}
+  source:
+    person: tomas
+    question_id: q29
+    quote: 'Office customers (customer ids starting office-) are mine: any refund or change on an office
+      order needs my approval in #office-orders first'
+  default: false
+  reason: null
+- id: R52
+  text: Customer replies must be short, warm, signed 'The Larkspur Pantry team', and reference the relevant
+    policy rule.
+  params: {}
+  source:
+    person: roisin
+    question_id: q52
+    quote: Sign replies 'The Larkspur Pantry team' and keep them short and warm
+  default: false
+  reason: null
+money:
+- rule_id: R16
+  kind: approval_above
+  value: 30000
+  value_to: null
+  unit: cents
+  condition: refund amount
+  outcome: 'require Aoife approval in #accounts channel'
+  step: 1
+- rule_id: R29
+  kind: approval_above
+  value: 0
+  value_to: null
+  unit: cents
+  condition: office order refund or change
+  outcome: 'require Tomás approval in #office-orders channel'
+  step: 2
+- rule_id: R13
+  kind: percent_bonus
+  value: 100
+  value_to: null
+  unit: percent
+  condition: spoiled item with photo
+  outcome: store credit
+  step: 3
+services:
+- name: TicketingSystem
+  used_for: create, merge, and track customer tickets
+- name: KitchenManagement
+  used_for: generate packing reports and manage box contents
+- name: AccountingSystem
+  used_for: process refunds, apply approvals, and issue store credit
+- name: CommunicationPlatform
+  used_for: send customer replies and post approval requests in Slack channels
+decisions:
+- decision: RequireApproval
+  reason: Refund amount is €300.00 or more, must be approved by Aoife before moving money
+  rule_ids:
+  - R16
+- decision: RequireOfficeApproval
+  reason: Refund or change on an office order must be approved by Tomás before processing
+  rule_ids:
+  - R29
+- decision: IssueStoreCredit
+  reason: Spoiled item provided with photo qualifies for store credit rather than card refund
+  rule_ids:
+  - R13
+success: []
+findings: []
+events:
+- schedule.packing_report
+reading: null
