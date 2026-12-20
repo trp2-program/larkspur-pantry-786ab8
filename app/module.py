@@ -462,7 +462,7 @@ def decide(event, facts, reading):
     needs_tomas = office and (refunding or change_intent)
 
     if needs_aoife or needs_tomas:
-        amount = refund if refunding else 0
+        approval_amount = refund if refunding else 0
         if reading.claims.missing_item:
             reason = f"missing item {', '.join(items)}"
         elif _spoiled_claim(reading):
@@ -528,9 +528,9 @@ def decide(event, facts, reading):
 
         approval_requests = []
         if needs_aoife:
-            approval_requests.append(_request("accounts", ticket_id, amount, reason))
+            approval_requests.append(_request("accounts", ticket_id, approval_amount, reason))
         if needs_tomas:
-            approval_requests.append(_request("office-orders", ticket_id, amount, reason))
+            approval_requests.append(_request("office-orders", ticket_id, approval_amount, reason))
 
         first = approval_requests[0]
         rest = approval_requests[1:]
