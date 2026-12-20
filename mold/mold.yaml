@@ -1,5 +1,5 @@
 product_id: larkspur-pantry-786ab8
-version: 1.0.0
+version: 1.1.0
 client_name: Larkspur Pantry
 brief: Customers write to us to skip, pause, cancel, change addresses, swap meals and complain about missing
   or spoiled items. Build a box desk that handles these tickets end to end in our systems and keeps the
@@ -24,12 +24,12 @@ rules:
   default: false
   reason: null
 - id: R31-2
-  text: Thursday box cutoff is Tuesday 18:00 Irish time.
+  text: Thursday box cutoff is Tuesday 12:00 Irish time.
   params: {}
   source:
-    person: declan
-    question_id: q31
-    quote: Thursday boxes Tuesday 18:00
+    person: change order
+    question_id: larkspur-change-1
+    quote: Thursday's packing cutoff moves to Tuesday 12:00
   default: false
   reason: null
 - id: R31-3
@@ -79,24 +79,24 @@ rules:
   default: false
   reason: null
 - id: R13
-  text: Missing items are refunded to the card at the meal price; spoiled items receive store credit only
-    with a photo, otherwise request a photo and do not move money.
+  text: Missing items are refunded to the card at the meal price; spoiled items with a photo are refunded
+    to the card, otherwise request a photo and do not move money.
   params: {}
   source:
-    person: aoife
-    question_id: q13
-    quote: Missing items are refunded to the card at the meal's price. Spoiled items get store credit
-      for the meal, and only with a photo; without a photo ask for one and move no money.
+    person: change order
+    question_id: larkspur-change-1
+    quote: spoiled items with a photo are refunded to the card instead of credited
   default: false
   reason: null
 - id: R16
   text: 'Refunds of €300.00 or more require Aoife’s approval in the #accounts channel before money is
-    moved.'
+    moved. Refunds for missing items over €20.00 also require Aoife’s approval in the #accounts channel
+    before money is moved; no approval was needed for missing-item refunds below €300.00 before.'
   params: {}
   source:
-    person: aoife
-    question_id: q16
-    quote: 'Refunds of €300.00 or more need my approval in #accounts before money moves'
+    person: change order
+    question_id: larkspur-change-1
+    quote: refunds for missing items over €20 need Aoife's approval
   default: false
   reason: null
 - id: R29
@@ -121,30 +121,62 @@ rules:
   default: false
   reason: null
 money:
-- rule_id: R16
-  kind: approval_above
+- condition: missing item
+  kind: cap
+  outcome: refund to card at the meal price
+  rule_id: R13
+  step: 1
+  unit: cents
   value: 30000
   value_to: null
+- condition: spoiled item with photo
+  kind: cap
+  outcome: refund to card at the meal price after photo is provided
+  rule_id: R13
+  step: 2
   unit: cents
-  condition: refund amount
-  outcome: 'require Aoife approval in #accounts channel'
+  value: 30000
+  value_to: null
+- condition: spoiled item without photo
+  kind: cap
+  outcome: no money moved until photo is received
+  rule_id: R13
   step: 1
-- rule_id: R29
-  kind: approval_above
+  unit: cents
   value: 0
   value_to: null
+- condition: refund
+  kind: approval_above
+  outcome: 'requires Aoife’s approval in #accounts before moving money'
+  rule_id: R16
+  step: 1
   unit: cents
-  condition: office order refund or change
-  outcome: 'require Tomás approval in #office-orders channel'
-  step: 2
-- rule_id: R13
-  kind: percent_bonus
-  value: 100
+  value: 30000
   value_to: null
-  unit: percent
-  condition: spoiled item with photo
-  outcome: store credit
-  step: 3
+- condition: missing item refund
+  kind: approval_above
+  outcome: 'requires Aoife’s approval in #accounts before moving money'
+  rule_id: R16
+  step: 1
+  unit: cents
+  value: 2000
+  value_to: null
+- condition: missing item refund
+  kind: approval_above
+  outcome: no approval needed below this amount
+  rule_id: R16
+  step: 2
+  unit: cents
+  value: 2000
+  value_to: 30000
+- condition: office order refund or change
+  kind: approval_above
+  outcome: 'requires Tomás’s approval in #office-orders before processing'
+  rule_id: R29
+  step: 1
+  unit: cents
+  value: 0
+  value_to: null
 services:
 - name: TicketingSystem
   used_for: create, merge, and track customer tickets
@@ -155,18 +187,52 @@ services:
 - name: CommunicationPlatform
   used_for: send customer replies and post approval requests in Slack channels
 decisions:
-- decision: RequireApproval
-  reason: Refund amount is €300.00 or more, must be approved by Aoife before moving money
+- decision: determine the next eligible delivery day for a requested box change
+  reason: Deliveries are only on Tuesday, Thursday and Saturday, and changes after a cutoff roll to the
+    following week.
   rule_ids:
-  - R16
-- decision: RequireOfficeApproval
-  reason: Refund or change on an office order must be approved by Tomás before processing
+  - R5
+  - R31-1
+  - R31-2
+  - R31-3
+  - R31-4
+- decision: decide whether a requested meal swap is safe
+  reason: A meal must never be swapped into a box containing an allergen declared for that subscription.
   rule_ids:
-  - R29
-- decision: IssueStoreCredit
-  reason: Spoiled item provided with photo qualifies for store credit rather than card refund
+  - R32
+- decision: merge duplicate tickets about the same box
+  reason: The customer should be acted on only once even if they open multiple tickets about the same
+    box.
+  rule_ids:
+  - R33
+- decision: generate and file the weekly packing report
+  reason: Last week’s packing report must be generated and filed every Monday morning.
+  rule_ids:
+  - R43
+- decision: decide missing-item refund amount and spoiled-item refund path
+  reason: Missing items are refunded at meal price; spoiled items need a photo before any refund is issued.
   rule_ids:
   - R13
+- decision: determine whether refund approval is required before moving money
+  reason: High-value refunds and missing-item refunds above the threshold need Aoife’s approval before
+    processing.
+  rule_ids:
+  - R16
+- decision: determine whether an office order refund or change needs approval
+  reason: Office orders require Tomás’s approval before any refund or change.
+  rule_ids:
+  - R29
+- decision: compose the customer reply
+  reason: Replies must be short, warm, signed by the team, and cite the relevant policy rule.
+  rule_ids:
+  - R52
+- decision: 'Where the words of R31-2, R13, R16 give more than an older cap on what may be paid back,
+    the newer words win: an amount such as a bonus is added in full, not cut to the older cap'
+  reason: The client's latest explicit words are followed (D39).
+  rule_ids:
+  - R31-2
+  - R13
+  - R16
 success: []
 findings: []
 events:
