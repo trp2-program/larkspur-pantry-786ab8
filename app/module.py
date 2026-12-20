@@ -17,6 +17,7 @@ from runtime.world import WorldError
 
 
 APPROVAL_LIMIT = 30000
+MISSING_APPROVAL = 2000
 SIGNOFF = "The Larkspur Pantry team"
 DELIVERY_DAYS = ("tue", "thu", "sat")
 DELIVERY_WORDS = {
@@ -202,9 +203,9 @@ def _qty(line):
     return q if isinstance(q, int) and q > 0 else 1
 
 
-def _refund_amount(facts, reading):
+def _item_amount(facts, reading):
+    """Refund amount in cents for the reported line(s), at meal price (R13)."""
     lines = _lines(facts)
-    remaining = (facts.get("payments") or {}).get("remaining")
     mapped = _mapped_lines(reading, lines)
     if not mapped:
         return None, None
@@ -214,34 +215,10 @@ def _refund_amount(facts, reading):
         price = cents(line.get("price"))
         if price is None:
             return None, None
-        base += price * _qty(line)
+        base += price
         names.append(name)
     if base <= 0:
         return None, None
-    if isinstance(remaining, int):
-        base = min(base, remaining)
-    return base, names
-
-
-def _credit_amount(facts, reading):
-    lines = _lines(facts)
-    remaining = (facts.get("payments") or {}).get("remaining")
-    mapped = _mapped_lines(reading, lines)
-    if not mapped:
-        return None, None
-    base = 0
-    names = []
-    for line, name in mapped:
-        price = cents(line.get("price"))
-        if price is None:
-            return None, None
-        qty = _qty(line)
-        base += share(price, 1, qty) if qty > 1 else price
-        names.append(name)
-    if base <= 0:
-        return None, None
-    if isinstance(remaining, int):
-        base = min(base, remaining)
     return base, names
 
 
@@ -517,29 +494,27 @@ def decide(event, facts, reading):
 
     office = _office(facts, reading)
     refund = ref_names = None
-    credit = cred_names = None
-    if reading.claims.missing_item:
-        refund, ref_names = _refund_amount(facts, reading)
-    elif _spoiled_claim(reading) and reading.claims.has_photo:
-        credit, cred_names = _credit_amount(facts, reading)
+    if reading.claims.missing_item or (_spoiled_claim(reading) and reading.claims.has_photo):
+        refund, ref_names = _item_amount(facts, reading)
 
     if reading.claims.missing_item and (refund is None or refund <= 0):
         return _ask(ticket_id, "Which item was missing? We refund it at the meal price.", ["R52", "R13"])
-    if _spoiled_claim(reading) and reading.claims.has_photo and (credit is None or credit <= 0):
-        return _ask(ticket_id, "Which item was spoiled? We add store credit for it with a photo.", ["R52", "R13"])
+    if _spoiled_claim(reading) and reading.claims.has_photo and (refund is None or refund <= 0):
+        return _ask(ticket_id, "Which item was spoiled? We refund it with a photo.", ["R52", "R13"])
 
-    needs_amount_approval = isinstance(refund, int) and refund >= APPROVAL_LIMIT
+    refunding = isinstance(refund, int) and refund > 0
+    missing_high = reading.claims.missing_item and refunding and refund > MISSING_APPROVAL
+    needs_amount_approval = refunding and refund >= APPROVAL_LIMIT
+    needs_aoife = needs_amount_approval or missing_high
     change_intent = intent in ("pause", "cancel", "change_address", "swap_meal")
-    needs_approval = (office or needs_amount_approval) and (
-        isinstance(refund, int) or isinstance(credit, int) or change_intent
-    )
+    needs_approval = (office or needs_aoife) and (refunding or change_intent)
 
     if needs_approval:
-        amount = refund if isinstance(refund, int) else credit if isinstance(credit, int) else 0
-        if isinstance(refund, int):
+        amount = refund if refunding else 0
+        if reading.claims.missing_item:
             reason = f"missing item {', '.join(ref_names or [])}"
-        elif isinstance(credit, int):
-            reason = f"spoiled item {', '.join(cred_names or [])}"
+        elif _spoiled_claim(reading):
+            reason = f"spoiled item {', '.join(ref_names or [])}"
         else:
             reason = f"{intent} change on an office order"
         order_id = _order_id(facts)
@@ -551,7 +526,7 @@ def decide(event, facts, reading):
                     f"Approval needed: {ticket_id} — {reason}, amount {amount} cents, order {order_id}.",
                 )
             )
-        if needs_amount_approval:
+        if needs_aoife:
             requests.append(
                 _post(
                     "accounts",
@@ -560,32 +535,23 @@ def decide(event, facts, reading):
             )
 
         done = []
-        if isinstance(refund, int):
+        if refunding:
+            kind = "missing item" if reading.claims.missing_item else "spoiled item"
             done = [
                 Action(
                     tool="payments_refund",
                     args={
                         "order_id": order_id,
                         "amount": refund,
-                        "reason": f"missing item {', '.join(ref_names or [])}, rules R13, R16, R29",
+                        "reason": f"{kind} {', '.join(ref_names or [])}, rules R13, R16, R29",
                     },
                     key=["refund", order_id, ",".join(ref_names or [])],
                 ),
-                _reply(ticket_id, f"We've refunded {usd(refund)} for the missing item.", ["R13", "R16", "R29"]),
-                _status(ticket_id, "solved"),
-            ]
-        elif isinstance(credit, int):
-            done = [
-                Action(
-                    tool="payments_issue_credit",
-                    args={
-                        "order_id": order_id,
-                        "amount": credit,
-                        "reason": "spoiled item with photo, rules R13, R29",
-                    },
-                    key=["credit", order_id, ",".join(cred_names or [])],
+                _reply(
+                    ticket_id,
+                    f"We've refunded {usd(refund)} for the {kind}.",
+                    ["R13", "R16", "R29"] if (needs_aoife or office) else ["R13", "R52"],
                 ),
-                _reply(ticket_id, f"We've added {usd(credit)} store credit for the spoiled item.", ["R13", "R29"]),
                 _status(ticket_id, "solved"),
             ]
         else:
@@ -600,7 +566,7 @@ def decide(event, facts, reading):
 
         # Build the two approval requests, second-first for two required approvals.
         approval_requests = []
-        if needs_amount_approval:
+        if needs_aoife:
             approval_requests.append(_request("accounts", ticket_id, amount, reason))
         if office:
             approval_requests.append(_request("office-orders", ticket_id, amount, reason))
@@ -613,7 +579,7 @@ def decide(event, facts, reading):
             _reply(ticket_id, "A colleague will be in touch about this shortly.", ["R16", "R29"]),
             _status(ticket_id, "pending"),
         ]
-        clauses = (["R29"] if office else []) + (["R16"] if needs_amount_approval else []) + ["R52"]
+        clauses = (["R29"] if office else []) + (["R16"] if needs_aoife else []) + ["R52"]
         return Decision(
             actions=requests,
             approval=Approval(request=first, then=then, if_rejected=rejected),
@@ -677,7 +643,14 @@ def decide(event, facts, reading):
             clauses=["R52", "R31-4"],
         )
 
-    if reading.claims.missing_item:
+    if refunding:
+        kind = "missing item" if reading.claims.missing_item else "spoiled item"
+        rules = ["R13", "R52"]
+        reply_text = (
+            f"Sorry the item went missing — we've refunded {usd(refund)} to your card."
+            if reading.claims.missing_item
+            else f"Thanks for the photo — we've refunded {usd(refund)} to your card for the spoiled item."
+        )
         return Decision(
             actions=[
                 Action(
@@ -685,34 +658,15 @@ def decide(event, facts, reading):
                     args={
                         "order_id": _order_id(facts),
                         "amount": refund,
-                        "reason": f"missing item {', '.join(ref_names or [])}, rule R13",
+                        "reason": f"{kind} {', '.join(ref_names or [])}, rule R13",
                     },
                     key=["refund", _order_id(facts), ",".join(ref_names or [])],
                 ),
-                _reply(ticket_id, f"Sorry the item went missing — we've refunded {usd(refund)} to your card.", ["R13"]),
+                _reply(ticket_id, reply_text, rules),
                 _status(ticket_id, "solved"),
             ],
             summary=f"refunded {usd(refund)}",
-            clauses=["R13", "R52"],
-        )
-
-    if _spoiled_claim(reading) and reading.claims.has_photo:
-        return Decision(
-            actions=[
-                Action(
-                    tool="payments_issue_credit",
-                    args={
-                        "order_id": _order_id(facts),
-                        "amount": credit,
-                        "reason": "spoiled item with photo, rule R13",
-                    },
-                    key=["credit", _order_id(facts), ",".join(cred_names or [])],
-                ),
-                _reply(ticket_id, f"Thanks for the photo — we've added {usd(credit)} store credit.", ["R13"]),
-                _status(ticket_id, "solved"),
-            ],
-            summary=f"issued {usd(credit)} credit",
-            clauses=["R13", "R52"],
+            clauses=rules,
         )
 
     return _ask(ticket_id, "How can we help with your box?", ["R52"])
