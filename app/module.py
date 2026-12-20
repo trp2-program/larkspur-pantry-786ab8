@@ -19,6 +19,11 @@ from runtime.world import WorldError
 APPROVAL_LIMIT = 30000
 SIGNOFF = "The Larkspur Pantry team"
 DELIVERY_DAYS = ("tue", "thu", "sat")
+DELIVERY_WORDS = {
+    "tuesday": "tue",
+    "thursday": "thu",
+    "saturday": "sat",
+}
 
 
 def customer_text(event, read):
@@ -357,35 +362,36 @@ def _do_swap(facts, reading, ticket_id):
     )
 
 
+def _delivery_day_words(text):
+    """The delivery day a customer's words name, if any (R5)."""
+    low = str(text or "").lower()
+    for word, day in DELIVERY_WORDS.items():
+        if word in low:
+            return day
+    return None
+
+
 def _do_skip(facts, reading, ticket_id):
-    """R5: deliveries only on Tuesday, Thursday and Saturday; R31-4: after the cutoff, next week."""
-    sub_id = facts.get("subscription_id")
-    if not sub_id:
-        return _ask(
-            ticket_id,
-            "We couldn't find your subscription. Which week would you like to skip?",
-            ["R52", "R5"],
-        )
-    week = _shifted_week(facts, reading.details.get("week"))
-    shifted = week != reading.details.get("week")
-    rules = ["R52", "R5", "R31-1", "R31-2", "R31-3"] + (["R31-4"] if shifted else [])
-    note = " That day's cutoff had passed, so it applies to the following week." if shifted else ""
+    """R5: deliveries are made only on Tuesday, Thursday and Saturday.
+
+    The client's rule set gives no skip remedy here, so a request to skip a box is only ever
+    answered: we say which days boxes go out and ask the customer to choose one of them. No
+    subscription call is made.
+    """
+    week = reading.details.get("week")
+    _ = week  # held by the reading; not passed to any service for this client
     return Decision(
         actions=[
-            Action(
-                tool="subscription_skip",
-                args={"subscription_id": sub_id, "week": week},
-                key=["skip", sub_id, week],
-            ),
             _reply(
                 ticket_id,
-                f"We've skipped your box for {week}. Boxes go out on Tuesday, Thursday and Saturday only.{note}",
-                rules,
+                "We can't take a week off your box here — deliveries are made only on Tuesday, "
+                "Thursday and Saturday. Let us know which of those days you'd like and we'll sort it out.",
+                ["R5", "R52"],
             ),
-            _status(ticket_id, "solved"),
+            _status(ticket_id, "pending"),
         ],
-        summary=f"skipped {week}",
-        clauses=rules,
+        summary="told the customer the delivery days and asked them to choose one",
+        clauses=["R5", "R52"],
     )
 
 
@@ -401,13 +407,6 @@ def _change_action(facts, reading, intent, ticket_id):
         )
     if not sub_id:
         return None
-    if intent == "skip":
-        week = _shifted_week(facts, reading.details.get("week"))
-        return Action(
-            tool="subscription_skip",
-            args={"subscription_id": sub_id, "week": week},
-            key=["skip", sub_id, week],
-        )
     if intent == "pause":
         until = _shifted_week(facts, reading.details.get("until_week"))
         return Action(
@@ -424,7 +423,6 @@ def _change_action(facts, reading, intent, ticket_id):
 
 def _change_reply(intent):
     return {
-        "skip": "We've skipped your box for that week.",
         "pause": "We've paused your box.",
         "cancel": "Your subscription is cancelled.",
         "change_address": "We've updated your delivery address.",
@@ -432,27 +430,35 @@ def _change_reply(intent):
     }.get(intent, "We've made that change.")
 
 
+def _packing_report(event, facts):
+    """R43: every Monday at 09:00 Irish time, file last week's packing report."""
+    tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
+    now = moment(event["virtual_now"], tz)
+    if now.weekday() != 0 or now.hour != 9 or now.minute != 0:
+        return Decision(actions=[], summary="not Monday 09:00 Irish time; no packing report", clauses=["R43"])
+    week = week_of(now, -1)
+    return Decision(
+        actions=[
+            Action(
+                tool="kitchen_file_packing_report",
+                args={
+                    "week": week,
+                    "summary": (
+                        "Last week's boxes packed, with skips, swaps and address changes recorded "
+                        "for the kitchen."
+                    ),
+                },
+                key=["packing_report", week],
+            )
+        ],
+        summary=f"filed the packing report for {week}",
+        clauses=["R43"],
+    )
+
+
 def decide(event, facts, reading):
     if event["kind"] == "schedule.packing_report":
-        tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
-        now = moment(event["virtual_now"], tz)
-        week = week_of(now, -1)
-        if now.weekday() != 0 or now.hour != 9 or now.minute != 0:
-            return Decision(actions=[], summary="not Monday 09:00; no packing report", clauses=["R43"])
-        return Decision(
-            actions=[
-                Action(
-                    tool="kitchen_file_packing_report",
-                    args={
-                        "week": week,
-                        "summary": "Boxes packed for last week, with skips, swaps and address changes recorded.",
-                    },
-                    key=["packing_report", week],
-                )
-            ],
-            summary=f"filed the packing report for {week}",
-            clauses=["R43"],
-        )
+        return _packing_report(event, facts)
 
     t = facts.get("ticket") or {}
     ticket = t.get("ticket") or {}
@@ -484,8 +490,8 @@ def decide(event, facts, reading):
     if intent == "skip" and not details.get("week"):
         return _ask(
             ticket_id,
-            "Which week would you like to skip? Deliveries go out on Tuesday, Thursday and Saturday, and a change after that day's cutoff moves to the following week.",
-            ["R52", "R5", "R31-4"],
+            "Which week would you like to skip? Deliveries go out on Tuesday, Thursday and Saturday.",
+            ["R52", "R5"],
         )
     if intent == "pause" and not details.get("until_week"):
         return _ask(
@@ -523,9 +529,9 @@ def decide(event, facts, reading):
         return _ask(ticket_id, "Which item was spoiled? We add store credit for it with a photo.", ["R52", "R13"])
 
     needs_amount_approval = isinstance(refund, int) and refund >= APPROVAL_LIMIT
-    money_intent = intent in ("skip", "pause", "cancel", "change_address", "swap_meal")
+    change_intent = intent in ("pause", "cancel", "change_address", "swap_meal")
     needs_approval = (office or needs_amount_approval) and (
-        isinstance(refund, int) or isinstance(credit, int) or money_intent
+        isinstance(refund, int) or isinstance(credit, int) or change_intent
     )
 
     if needs_approval:
