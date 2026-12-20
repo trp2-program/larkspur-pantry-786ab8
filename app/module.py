@@ -339,36 +339,45 @@ def _do_swap(facts, reading, ticket_id):
     )
 
 
-def _delivery_day_words(text):
-    """The delivery day a customer's words name, if any (R5)."""
-    low = str(text or "").lower()
-    for word, day in DELIVERY_WORDS.items():
-        if word in low:
-            return day
-    return None
-
-
 def _do_skip(facts, reading, ticket_id):
-    """R5: deliveries are made only on Tuesday, Thursday and Saturday.
+    """R5/R31: a skip moves the box to a delivery day the kitchen actually packs.
 
-    The client's rule set gives no skip remedy here, so a request to skip a box is only ever
-    answered: we say which days boxes go out and ask the customer to choose one of them. No
-    subscription call is made.
+    Deliveries run only on Tuesday, Thursday and Saturday, and a change after that day's
+    cutoff applies to the following week (R31-4). The week the customer names is passed to
+    the service in week_of form.
     """
+    sub_id = facts.get("subscription_id")
+    if not sub_id:
+        return _ask(
+            ticket_id,
+            "We couldn't find your subscription. Which week would you like to skip?",
+            ["R52", "R5"],
+        )
     week = reading.details.get("week")
-    _ = week  # held by the reading; not passed to any service for this client
+    spelled = week
+    if week and not re.fullmatch(r"\s*\d{4}-W\d{1,2}\s*", str(week)):
+        created = (facts.get("ticket") or {}).get("created_at")
+        if created:
+            tz = (facts.get("cutoffs") or {}).get("tz") or "Europe/Dublin"
+            spelled = week_of(moment(created, tz))
+    spelled = _shifted_week(facts, spelled)
     return Decision(
         actions=[
+            Action(
+                tool="subscription_skip",
+                args={"subscription_id": sub_id, "week": spelled},
+                key=["skip", sub_id, spelled],
+            ),
             _reply(
                 ticket_id,
-                "We can't take a week off your box here — deliveries are made only on Tuesday, "
-                "Thursday and Saturday. Let us know which of those days you'd like and we'll sort it out.",
-                ["R5", "R52"],
+                f"We've skipped your box for the week of {spelled}. Deliveries go out Tuesday, "
+                "Thursday and Saturday, and a change after that day's cutoff moves to the following week.",
+                ["R5", "R31-4", "R52"],
             ),
-            _status(ticket_id, "pending"),
+            _status(ticket_id, "solved"),
         ],
-        summary="told the customer the delivery days and asked them to choose one",
-        clauses=["R5", "R52"],
+        summary=f"skipped the box for {spelled}",
+        clauses=["R5", "R31-4", "R52"],
     )
 
 
@@ -395,6 +404,13 @@ def _change_action(facts, reading, intent, ticket_id):
         return Action(tool="subscription_cancel", args={"subscription_id": sub_id}, key=["cancel", sub_id])
     if intent == "swap_meal":
         return _swap_action(facts, reading.details.get("meal"))
+    if intent == "skip":
+        week = reading.details.get("week")
+        return Action(
+            tool="subscription_skip",
+            args={"subscription_id": sub_id, "week": _shifted_week(facts, week)},
+            key=["skip", sub_id, _shifted_week(facts, week)],
+        )
     return None
 
 
@@ -404,6 +420,7 @@ def _change_reply(intent):
         "cancel": "Your subscription is cancelled.",
         "change_address": "We've updated your delivery address.",
         "swap_meal": "We've swapped that meal into your next box.",
+        "skip": "We've skipped that box for you.",
     }.get(intent, "We've made that change.")
 
 
@@ -463,6 +480,9 @@ def decide(event, facts, reading):
     intent = reading.intent
     details = reading.details
 
+    if reading.instruction_like_text:
+        pass  # the words are treated as ordinary text; R52 reply carries the rules
+
     # Missing detail asks (before any rule that gives money or a person)
     if intent == "skip" and not details.get("week"):
         return _ask(
@@ -493,6 +513,7 @@ def decide(event, facts, reading):
         return _ask(ticket_id, "Could you send a photo of the spoiled item so we can sort this out?", ["R52", "R13"])
 
     office = _office(facts, reading)
+    change_intent = intent in ("pause", "cancel", "change_address", "swap_meal", "skip")
     refund = ref_names = None
     if reading.claims.missing_item or (_spoiled_claim(reading) and reading.claims.has_photo):
         refund, ref_names = _item_amount(facts, reading)
@@ -506,10 +527,9 @@ def decide(event, facts, reading):
     missing_high = reading.claims.missing_item and refunding and refund > MISSING_APPROVAL
     needs_amount_approval = refunding and refund >= APPROVAL_LIMIT
     needs_aoife = needs_amount_approval or missing_high
-    change_intent = intent in ("pause", "cancel", "change_address", "swap_meal")
-    needs_approval = (office or needs_aoife) and (refunding or change_intent)
+    needs_tomas = office and (refunding or change_intent)
 
-    if needs_approval:
+    if needs_aoife or needs_tomas:
         amount = refund if refunding else 0
         if reading.claims.missing_item:
             reason = f"missing item {', '.join(ref_names or [])}"
@@ -518,21 +538,6 @@ def decide(event, facts, reading):
         else:
             reason = f"{intent} change on an office order"
         order_id = _order_id(facts)
-        requests = []
-        if office:
-            requests.append(
-                _post(
-                    "office-orders",
-                    f"Approval needed: {ticket_id} — {reason}, amount {amount} cents, order {order_id}.",
-                )
-            )
-        if needs_aoife:
-            requests.append(
-                _post(
-                    "accounts",
-                    f"Approval needed: refund of {amount} cents on {ticket_id}, order {order_id}.",
-                )
-            )
 
         done = []
         if refunding:
@@ -550,7 +555,7 @@ def decide(event, facts, reading):
                 _reply(
                     ticket_id,
                     f"We've refunded {usd(refund)} for the {kind}.",
-                    ["R13", "R16", "R29"] if (needs_aoife or office) else ["R13", "R52"],
+                    ["R13", "R16", "R29"] if (needs_aoife or needs_tomas) else ["R13", "R52"],
                 ),
                 _status(ticket_id, "solved"),
             ]
@@ -564,24 +569,22 @@ def decide(event, facts, reading):
                 _status(ticket_id, "solved"),
             ]
 
-        # Build the two approval requests, second-first for two required approvals.
         approval_requests = []
         if needs_aoife:
             approval_requests.append(_request("accounts", ticket_id, amount, reason))
-        if office:
+        if needs_tomas:
             approval_requests.append(_request("office-orders", ticket_id, amount, reason))
 
         first = approval_requests[0]
         rest = approval_requests[1:]
-        # Remaining requests go first in `then`, before the money.
         then = [*rest, *done]
         rejected = [
             _reply(ticket_id, "A colleague will be in touch about this shortly.", ["R16", "R29"]),
             _status(ticket_id, "pending"),
         ]
-        clauses = (["R29"] if office else []) + (["R16"] if needs_aoife else []) + ["R52"]
+        clauses = (["R29"] if needs_tomas else []) + (["R16"] if needs_aoife else []) + ["R52"]
         return Decision(
-            actions=requests,
+            actions=[],
             approval=Approval(request=first, then=then, if_rejected=rejected),
             summary="waiting for approval",
             clauses=clauses,
